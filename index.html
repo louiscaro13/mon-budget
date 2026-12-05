@@ -81,7 +81,7 @@ nav.tabs button.on{color:var(--text);border-bottom-color:var(--accent);font-weig
 .legend span::before{content:"";display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px;vertical-align:-1px;background:var(--c)}
 .toolbar{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px;align-items:center}
 .toolbar input[type=search]{flex:1 1 220px}
-input[type=text],input[type=search],input[type=number],input[type=date],select{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:7px 10px;min-width:0}
+input[type=text],input[type=password],input[type=search],input[type=number],input[type=date],select{background:var(--surface);border:1px solid var(--border);border-radius:8px;padding:7px 10px;min-width:0}
 input:focus,select:focus,button:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 .btn{border:1px solid var(--border);background:var(--surface);border-radius:8px;padding:8px 14px;cursor:pointer;font-weight:550}
 .btn:hover{background:var(--hover)}
@@ -260,7 +260,7 @@ dialog.sheet{padding:0;width:min(560px,100vw);max-width:100vw;border-radius:18px
 <div class="wrap">
   <header class="top">
     <h1>Mon <span>Budget</span></h1>
-    <span class="sync local" id="sync">💾 Local</span>
+    <span class="sync local" id="sync" role="button" tabindex="0" style="cursor:pointer">💾 Local</span>
     <button class="btn primary sm addTop" data-qa>+ Dépense</button>
     <div class="monthnav" id="monthnav">
       <div class="seg" id="modeSeg"><button data-mode="month">Mois</button><button data-mode="year">Année</button></div>
@@ -458,9 +458,10 @@ let cloud = null, lastSaved = {}, flushTimer = null, flushing = false, flushAgai
 const SYNC_TXT = {local:'💾 Local', loading:'⏳ Chargement…', ok:'☁️ Synchronisé', saving:'⏳ Enregistrement…', offline:'⚠️ Hors ligne', error:'⚠️ Erreur'};
 function setSync(st, msg){ const el = document.getElementById('sync'); if (!el) return; el.className = 'sync ' + st; el.textContent = SYNC_TXT[st]; el.title = msg || ''; }
 function save(){
+  if (gs) trackChanges();
   try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); }
   catch(e){ if (!cloud && !saveWarned) { saveWarned = true; toast("⚠️ Le navigateur refuse la sauvegarde automatique : pense à exporter une sauvegarde (onglet Importer)."); } }
-  if (!cloud) return;
+  if (!cloud) { gistSchedule(); return; }
   dirty = true; setSync('saving');
   clearTimeout(flushTimer); flushTimer = setTimeout(flush, 400);
 }
@@ -499,6 +500,157 @@ let pendingRender = false;
 function busyUI(){ const a = document.activeElement; return [...document.querySelectorAll('dialog')].some(d => d.open) || (a && a.closest('#view') && /^(INPUT|SELECT|TEXTAREA)$/.test(a.tagName)); }
 function scheduleRender(){ if (busyUI()) pendingRender = true; else render(); }
 document.addEventListener('focusout', () => setTimeout(() => { if (pendingRender && !busyUI()) { pendingRender = false; render(); } }, 50));
+/* ============================================================
+   Synchronisation GitHub (site hébergé hors claude.ai) :
+   l'état complet est chiffré (AES-256-GCM, clé tirée du mot de passe par PBKDF2)
+   puis rangé dans un Gist secret du compte GitHub. Fusion par opération (horodatage u),
+   suppressions propagées par des « pierres tombales » (state.deleted).
+   ============================================================ */
+const GIST_FILE = 'mon-budget.enc', GIST_KEY = 'mb-gist';
+let gs = null, gsTimer = null, gsBusy = false, gsAgain = false, gsEtag = null, gsSalt = null, gsRemoteSig = null, gsLast = null;
+let base = {tx:new Map(), meta:''};
+const metaOf = st => { const {tx, deleted, metaU, ...m} = st; return m; };
+function setBaseline(){
+  base = {tx:new Map(), meta:JSON.stringify(metaOf(state))};
+  for (const t of state.tx) { const {u, ...rest} = t; base.tx.set(t.id, JSON.stringify(rest)); }
+}
+function trackChanges(){
+  const now = Date.now(), seen = new Set();
+  for (const t of state.tx) {
+    seen.add(t.id); const {u, ...rest} = t, j = JSON.stringify(rest);
+    if (base.tx.get(t.id) !== j) { t.u = now; base.tx.set(t.id, j); }
+  }
+  for (const id of [...base.tx.keys()]) if (!seen.has(id)) { (state.deleted = state.deleted || {})[id] = now; base.tx.delete(id); }
+  const mj = JSON.stringify(metaOf(state)); if (mj !== base.meta) { state.metaU = now; base.meta = mj; }
+}
+const syncSig = st => JSON.stringify([st.metaU || 0, Object.keys(st.deleted || {}).length, (st.tx || []).map(t => t.id + ':' + (t.u || 0)).sort()]);
+function mergeStates(L, Rm){
+  const del = {...(Rm.deleted || {})};
+  for (const [k, v] of Object.entries(L.deleted || {})) del[k] = Math.max(del[k] || 0, v);
+  const map = new Map();
+  for (const t of Rm.tx || []) map.set(t.id, t);
+  for (const t of L.tx || []) { const o = map.get(t.id); if (!o || (t.u || 0) >= (o.u || 0)) map.set(t.id, t); }
+  const tx = [...map.values()].filter(t => !(del[t.id] && del[t.id] >= (t.u || 0)));
+  const newer = (Rm.metaU || 0) > (L.metaU || 0) ? Rm : L, older = newer === Rm ? L : Rm;
+  const meta = {...metaOf(newer)};
+  const imps = new Map(); [...(older.imports || []), ...(newer.imports || [])].forEach(i => imps.set(i.id, i));
+  meta.imports = [...imps.values()].sort((a, b) => String(a.at).localeCompare(String(b.at)));
+  meta.rules = {...(older.rules || {}), ...(newer.rules || {})};
+  const cut = Date.now() - 180 * 864e5; for (const k in del) if (del[k] < cut) delete del[k];
+  const st = Object.assign(blankState(), meta, {tx, deleted:del, metaU:Math.max(L.metaU || 0, Rm.metaU || 0)});
+  st.plan = Object.assign(blankPlan(), meta.plan || {});
+  return st;
+}
+// --- chiffrement ---
+const te = new TextEncoder(), td = new TextDecoder(), keyCache = new Map();
+const b64 = buf => { const a = new Uint8Array(buf); let s = ''; for (let i = 0; i < a.length; i += 0x8000) s += String.fromCharCode.apply(null, a.subarray(i, i + 0x8000)); return btoa(s); };
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+async function getKey(pass, salt){
+  const id = pass.length + ':' + b64(salt); if (keyCache.has(id + pass)) return keyCache.get(id + pass);
+  const k = await crypto.subtle.importKey('raw', te.encode(pass), 'PBKDF2', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey({name:'PBKDF2', salt, iterations:250000, hash:'SHA-256'}, k, {name:'AES-GCM', length:256}, false, ['encrypt', 'decrypt']);
+  keyCache.set(id + pass, key); return key;
+}
+async function gz(bytes, comp){
+  if (!window.CompressionStream) return null;
+  const st = new Blob([bytes]).stream().pipeThrough(comp ? new CompressionStream('gzip') : new DecompressionStream('gzip'));
+  return new Uint8Array(await new Response(st).arrayBuffer());
+}
+async function sealState(st, pass){
+  let data = te.encode(JSON.stringify(st)), z = 0;
+  const c = await gz(data, true); if (c) { data = c; z = 1; }
+  if (!gsSalt) gsSalt = crypto.getRandomValues(new Uint8Array(16));
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({name:'AES-GCM', iv}, await getKey(pass, gsSalt), data);
+  return JSON.stringify({app:'mon-budget', v:1, z, salt:b64(gsSalt), iv:b64(iv), ct:b64(ct), at:new Date().toISOString()});
+}
+async function openState(text, pass){
+  const o = JSON.parse(text); const salt = unb64(o.salt);
+  let data;
+  try { data = new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM', iv:unb64(o.iv)}, await getKey(pass, salt), unb64(o.ct))); }
+  catch(e) { throw new Error('BADPASS'); }
+  gsSalt = salt;
+  if (o.z) { data = await gz(data, false); if (!data) throw new Error('Navigateur trop ancien pour lire la synchronisation'); }
+  return JSON.parse(td.decode(data));
+}
+// --- API GitHub ---
+async function ghApi(path, opts = {}){
+  const r = await fetch('https://api.github.com' + path, {cache:'no-store', ...opts, headers:{'Accept':'application/vnd.github+json', 'Authorization':'Bearer ' + gs.token, ...(opts.headers || {})}});
+  if (r.status === 401) throw new Error('Clé GitHub refusée ou expirée');
+  return r;
+}
+async function gistFetch(){
+  const r = await ghApi('/gists/' + gs.id, {headers:gsEtag ? {'If-None-Match':gsEtag} : {}});
+  if (r.status === 304) return 'same';
+  if (r.status === 404) throw new Error('Gist de synchronisation introuvable');
+  if (!r.ok) throw new Error('GitHub ' + r.status);
+  const g = await r.json(); gsEtag = r.headers.get('ETag');
+  const f = g.files && g.files[GIST_FILE]; if (!f) return null;
+  const text = f.truncated ? await (await fetch(f.raw_url, {cache:'no-store'})).text() : f.content;
+  const remote = await openState(text, gs.pass);
+  gsRemoteSig = syncSig(remote);
+  return remote;
+}
+async function gistPush(){
+  const content = await sealState(state, gs.pass);
+  const r = await ghApi('/gists/' + gs.id, {method:'PATCH', headers:{'Content-Type':'application/json'}, body:JSON.stringify({files:{[GIST_FILE]:{content}}})});
+  if (!r.ok) throw new Error('GitHub ' + r.status);
+  gsEtag = r.headers.get('ETag'); gsRemoteSig = syncSig(state);
+}
+function gistSchedule(delay = 1500){ if (!gs) return; clearTimeout(gsTimer); setSync('saving'); gsTimer = setTimeout(gistSync, delay); }
+async function gistSync(){
+  if (!gs) return;
+  if (gsBusy) { gsAgain = true; return; }
+  gsBusy = true;
+  try {
+    const remote = await gistFetch();
+    if (remote && remote !== 'same') {
+      const merged = mergeStates(state, remote);
+      if (syncSig(merged) !== syncSig(state) || JSON.stringify(metaOf(merged)) !== JSON.stringify(metaOf(state))) {
+        state = merged; try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); } catch(e) {}
+        setBaseline(); afterLoad(); setBaseline(); scheduleRender();
+      }
+    }
+    if (syncSig(state) !== gsRemoteSig) await gistPush();
+    gsLast = new Date(); setSync('ok', 'Dernière synchronisation : ' + gsLast.toLocaleTimeString('fr-FR'));
+  } catch(e) {
+    console.error(e);
+    if (e.message === 'BADPASS') { setSync('error', 'Mot de passe de synchronisation incorrect'); toast('⚠️ Mot de passe de synchronisation incorrect sur cet appareil (☰ Plus → Importer).', 8000); }
+    else { setSync('offline', e.message); gsTimer = setTimeout(gistSync, 20000); }
+  }
+  gsBusy = false;
+  if (gsAgain) { gsAgain = false; gistSchedule(300); }
+}
+async function gistSetup(token, pass){
+  gs = {token:token.trim(), pass};
+  try {
+    const r = await ghApi('/gists?per_page=100'); if (!r.ok) throw new Error('GitHub ' + r.status);
+    const found = (await r.json()).find(g => g.files && g.files[GIST_FILE]);
+    if (found) {
+      gs.id = found.id; gsEtag = null; gsSalt = null;
+      const remote = await gistFetch();   // lève BADPASS si le mot de passe diffère de l'autre appareil
+      if (remote && remote !== 'same') { state = mergeStates(state, remote); try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); } catch(e) {} }
+    } else {
+      gsSalt = null;
+      const content = await sealState(state, gs.pass);
+      const c = await ghApi('/gists', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({description:'Mon Budget – synchronisation chiffrée', public:false, files:{[GIST_FILE]:{content}}})});
+      if (!c.ok) throw new Error(c.status === 403 || c.status === 404 ? 'La clé n\'a pas le droit « gist »' : 'GitHub ' + c.status);
+      const g = await c.json(); gs.id = g.id; gsEtag = c.headers.get('ETag'); gsRemoteSig = syncSig(state);
+    }
+    lsSet(GIST_KEY, JSON.stringify(gs));
+    setBaseline(); afterLoad(); setBaseline(); render(); gistSchedule(200);
+    return found ? 'joined' : 'created';
+  } catch(e) { gs = null; throw e; }
+}
+function initGist(){
+  if (window.claude) return;   // sur claude.ai la synchronisation passe par l'espace privé
+  let saved = null; try { saved = JSON.parse(localStorage.getItem(GIST_KEY)); } catch(e) {}
+  if (!saved || !saved.token || !saved.id) return;
+  gs = saved; setBaseline(); gistSchedule(300);
+  setInterval(() => { if (gs && document.visibilityState === 'visible' && !gsBusy) gistSchedule(0); }, 30000);
+  document.addEventListener('visibilitychange', () => { if (gs && document.visibilityState === 'visible') gistSchedule(0); });
+}
+
 async function initCloud(){
   if (!window.claude || typeof window.claude.use !== 'function') return;
   let db = null, user = null;
@@ -1921,7 +2073,21 @@ function renderRec(v){
 }
 
 function renderImport(v){
-  v.innerHTML = `<div class="card"><h2>Importer des relevés</h2>
+  const gsCard = cloud ? '' : `<div class="card" id="gsCard" style="margin-bottom:16px"><h2>🔄 Synchronisation entre tes appareils</h2>
+    ${gs ? `<p class="small" style="margin-top:0">✅ Activée sur cet appareil. Tes données sont chiffrées avec ton mot de passe puis rangées dans un Gist secret de ton compte GitHub.${gsLast ? ` Dernière synchronisation : ${gsLast.toLocaleTimeString('fr-FR')}.` : ''}</p>
+      <div class="toolbar"><button class="btn primary sm" id="gsNow">Synchroniser maintenant</button><button class="btn sm danger" id="gsOff">Désactiver sur cet appareil</button></div>`
+    : `<p class="small" style="margin-top:0">Pour retrouver les mêmes données sur ton téléphone et ton ordinateur. À faire une fois sur chaque appareil :</p>
+      <ol class="small" style="padding-left:20px;margin:0 0 10px">
+        <li>Crée une clé GitHub limitée aux Gists : <a href="https://github.com/settings/tokens/new?scopes=gist&description=Mon%20Budget" target="_blank" rel="noopener">ouvrir GitHub</a> → en bas « Generate token » → copie la clé <code>ghp_…</code> (garde-la pour ton 2e appareil).</li>
+        <li>Choisis un mot de passe de synchronisation : <b>le même sur tous tes appareils</b>. Il chiffre tes données ; sans lui, personne ne peut les lire (pas même GitHub).</li>
+      </ol>
+      <div class="form-grid">
+        <label>Clé GitHub<input type="password" id="gsToken" placeholder="ghp_…" autocomplete="off"></label>
+        <label>Mot de passe de synchronisation<input type="password" id="gsPass" placeholder="au moins 8 caractères" autocomplete="new-password"></label>
+      </div>
+      <div class="toolbar" style="margin:10px 0 0"><button class="btn primary" id="gsOn">Activer la synchronisation</button></div>`}
+  </div>`;
+  v.innerHTML = gsCard + `<div class="card"><h2>Importer des relevés</h2>
     <div class="drop" data-drop><strong>Glisse tes relevés ici</strong><span class="muted small">PDF, CSV, OFX ou QIF · plusieurs fichiers à la fois · les doublons sont détectés</span></div>
     <p class="muted small" style="margin-bottom:0">🔒 Les fichiers sont lus dans ton navigateur. ${cloud ? 'Les opérations sont enregistrées dans ton espace privé sur claude.ai et synchronisées entre tes appareils ; personne d\'autre n\'y a accès.' : 'Les données sont stockées sur cet appareil, dans ce navigateur.'}</p></div>
   <div class="card" style="margin-top:16px"><h2>Historique des imports</h2>
@@ -1935,6 +2101,24 @@ function renderImport(v){
     if (!await ask('Supprimer toutes les opérations de cet import ?', {ok:'Supprimer', danger:true})) return;
     state.tx = state.tx.filter(t => t.src !== b.dataset.id); state.imports = state.imports.filter(i => i.id !== b.dataset.id);
     ui.month = null; save(); render();
+  });
+  $('#gsOn')?.addEventListener('click', async () => {
+    const token = $('#gsToken').value.trim(), pass = $('#gsPass').value;
+    if (!token) return toast('Colle ta clé GitHub.');
+    if (pass.length < 8) return toast('Choisis un mot de passe d\'au moins 8 caractères.');
+    $('#gsOn').disabled = true; $('#gsOn').textContent = 'Connexion…';
+    try {
+      const how = await gistSetup(token, pass);
+      toast(how === 'joined' ? '✅ Synchronisation activée : données récupérées et fusionnées' : '✅ Synchronisation activée. Fais pareil sur ton autre appareil avec la même clé et le même mot de passe.', 8000);
+    } catch(e) {
+      toast(e.message === 'BADPASS' ? '❌ Ce mot de passe ne correspond pas à celui de ton autre appareil.' : '❌ ' + (e.message || e), 8000);
+      $('#gsOn').disabled = false; $('#gsOn').textContent = 'Activer la synchronisation';
+    }
+  });
+  $('#gsNow')?.addEventListener('click', () => { gistSchedule(0); toast('Synchronisation…', 1500); });
+  $('#gsOff')?.addEventListener('click', async () => {
+    if (!await ask('Désactiver la synchronisation sur cet appareil ?\nTes données restent ici et sur GitHub.', {ok:'Désactiver'})) return;
+    gs = null; clearTimeout(gsTimer); try { localStorage.removeItem(GIST_KEY); } catch(e) {} setSync('local'); render();
   });
   $('#expBtn').onclick = () => { state.lastBackup = new Date().toISOString(); save(); return download('mon-budget-sauvegarde-' + new Date().toISOString().slice(0, 10) + '.json', JSON.stringify(state, null, 1), 'application/json'); };
   $('#impBtn').onclick = () => $('#backupIn').click();
@@ -1987,6 +2171,7 @@ async function download(name, content, type){
    Événements globaux
    ============================================================ */
 $('#tabs').onclick = e => { const b = e.target.closest('button'); if (b) { ui.tab = b.dataset.tab; render(); } };
+$('#sync').onclick = () => { if (!cloud) { ui.tab = 'import'; render(); setTimeout(() => $('#gsCard')?.scrollIntoView({block:'start'}), 50); } };
 $('#bnav').onclick = e => {
   const b = e.target.closest('button[data-tab]'); if (!b) return;
   if (b.dataset.tab === 'more') { $('#moreDlg').showModal(); return; }
@@ -2197,11 +2382,13 @@ function afterLoad(){
   if (n) save();
   syncSalary();
 }
+setBaseline();
 afterLoad();
 render();
 initCloud();
+initGist();
 setTimeout(() => {
-  if (cloud || !state.tx.length) return;
+  if (cloud || gs || !state.tx.length) return;
   try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch(e) {}
   const last = state.lastBackup ? (Date.now() - new Date(state.lastBackup)) / 864e5 : Infinity;
   if (last > 14) toast(`💾 Tes données ne sont enregistrées que sur cet appareil${isFinite(last) ? ` (dernière sauvegarde il y a ${Math.round(last)} jours)` : ''} : exporte une sauvegarde (☰ Plus → Importer).`, 9000);
